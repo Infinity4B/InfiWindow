@@ -19,10 +19,15 @@ const (
 // app is the UI state. Everything here is read and written on the main
 // thread; goroutines hand over their results with win.Update.
 type app struct {
-	win    *mygo.Window
-	tray   *mygo.Tray
-	cancel context.CancelFunc
-	log    *activity.Log
+	win *mygo.Window
+	// wakeWin and wakeApp are what showWindow drives: the main window, once
+	// ready has made it (nil before that), and the application. The narrow
+	// types let main_test.go record the calls without a running app.
+	wakeWin windowHandle
+	wakeApp appHandle
+	tray    *mygo.Tray
+	cancel  context.CancelFunc
+	log     *activity.Log
 
 	trayRemote, trayToggle, trayAuto, trayIPad, trayPC, trayHiDPI *mygo.MenuItem
 	trayOn, trayInit                                              bool
@@ -52,7 +57,7 @@ type app struct {
 }
 
 func newApp() *app {
-	a := &app{page: pageOverview, kick: make(chan struct{}, 1)}
+	a := &app{page: pageOverview, kick: make(chan struct{}, 1), wakeApp: mygo.App}
 	a.log = activity.New(func() {
 		if a.win != nil {
 			a.win.Invalidate()
