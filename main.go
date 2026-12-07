@@ -35,10 +35,13 @@ func main() {
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 
 	a := newApp()
+	// Reopening a running app — Spotlight, Finder, open -a InfiWindow — is
+	// not a second launch: LaunchServices starts no second process and sends
+	// applicationShouldHandleReopen instead, which mygo reports here. Without
+	// this, a window hidden by close, Cmd+W or Cmd+H never comes back.
+	mygo.App.OnActivate(a.activate)
 	mygo.App.OnSecondInstance(func(args []string, _ string) {
-		if !a.handleArgs(args) {
-			a.showWindow()
-		}
+		a.secondInstance(args)
 	})
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { a.quitting = true })
 	mygo.App.OnQuitCanceled(func() { a.quitting = false })
@@ -89,6 +92,7 @@ func (a *app) ready() {
 		Hidden:        mygo.App.WasOpenedAtLogin(),
 		Content:       ui.View(a.view),
 	})
+	a.wakeWin = a.win // the reopen path drives the same window
 	a.win.OnClose(func(e *mygo.CloseEvent) {
 		// Closing only hides: the app keeps working from the menu bar.
 		if !a.quitting {
@@ -188,12 +192,53 @@ func (a *app) shutdown() {
 	}
 }
 
+// windowHandle is the part of *mygo.Window the reopen path drives, and
+// appHandle the part of mygo.App, so main_test.go can record the calls in
+// order without a running app.
+type windowHandle interface {
+	Restore()
+	Show()
+	Focus()
+}
+
+type appHandle interface {
+	IsHidden() bool
+	Show()
+	Focus()
+}
+
+// activate handles mygo.App.OnActivate: the app was reopened while it runs.
+// hasVisibleWindows is ignored on purpose. AppKit reports true for a window
+// that was minimized, and for one behind another app or on another Space,
+// and in all of those the window still has to come back.
+func (a *app) activate(_ bool) {
+	a.showWindow()
+}
+
+// secondInstance handles mygo.App.OnSecondInstance: another process was
+// started, so its command-line actions run here, or, with none, the window
+// comes to the front.
+func (a *app) secondInstance(args []string) {
+	if !a.handleArgs(args) {
+		a.showWindow()
+	}
+}
+
+// showWindow brings the main window back to the front: from the tray menu, a
+// second launch or a reopen from Spotlight. Any goroutine; mygo moves each
+// call to the main thread.
 func (a *app) showWindow() {
-	if a.win == nil {
+	// wakeWin is nil until ready has made the window, and quitting skips the
+	// window a quit is already tearing down.
+	if a.wakeWin == nil || a.quitting {
 		return
 	}
-	a.win.Show()
-	a.win.Restore()
-	a.win.Focus()
-	mygo.App.Focus()
+	if a.wakeApp.IsHidden() {
+		a.wakeApp.Show() // Cmd+H hid the whole app: unhide it first
+	}
+	// Restore before Show, or a minimized window stays in the Dock.
+	a.wakeWin.Restore()
+	a.wakeWin.Show()
+	a.wakeWin.Focus()
+	a.wakeApp.Focus()
 }
