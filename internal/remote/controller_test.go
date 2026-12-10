@@ -272,3 +272,37 @@ func TestManualCreateAdoptsModes(t *testing.T) {
 		t.Fatalf("on=%v adopts=%d, want adopt once", s.DisplayOn, h.disp.adopts)
 	}
 }
+
+// Configuration can change without changing the effective display. A pending
+// recreate, a bad custom size, and recovery must still affect the next event.
+func TestReconcileSameGeometryAndInvalidGeometry(t *testing.T) {
+	cfg := DefaultConfig()
+	d := &fakeDisplays{}
+	c := New(cfg, d, &fakeSource{}, activity.New(nil), func(Config) error { return nil }, func(Snapshot) {})
+	change := func(f func()) { f(); (<-c.cmds)(); c.reconcile() }
+	change(func() { c.SetConfig(cfg) })
+	change(c.CreateNow)
+	cfg.Profiles.PC.Portrait = true // inactive profile
+	change(func() { c.SetConfig(cfg) })
+	cfg.Profiles.IPad.CustomW = 1600 // ignored until both dimensions are present
+	change(func() { c.SetConfig(cfg) })
+	if d.creates != 1 || !d.on {
+		t.Fatalf("equivalent geometry recreated: %+v", d)
+	}
+	cfg.Layout = display.LayoutExtend
+	change(func() { c.SetConfig(cfg) })
+	change(c.Recreate)
+	if d.creates != 3 {
+		t.Fatalf("layout or explicit recreate lost: %d", d.creates)
+	}
+	cfg.Profiles.IPad.CustomH = 200
+	change(func() { c.SetConfig(cfg) })
+	if c.snap.SpecErr == "" || d.on {
+		t.Fatalf("invalid spec accepted: %+v", c.snap)
+	}
+	cfg.Profiles.IPad.CustomH = 1000
+	change(func() { c.SetConfig(cfg) })
+	if c.snap.SpecErr != "" || !d.on || d.creates != 4 {
+		t.Fatalf("valid spec not restored: %+v", c.snap)
+	}
+}

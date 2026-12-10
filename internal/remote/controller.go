@@ -7,6 +7,7 @@ package remote
 
 import (
 	"context"
+	"reflect"
 	"time"
 
 	"github.com/Infinity4B/infiwindow/internal/activity"
@@ -75,8 +76,7 @@ type Controller struct {
 	snap       Snapshot
 	history    []float64
 	retryAfter time.Time
-	builtSpec  device.Spec
-	builtLay   display.Layout
+	rebuild    bool // explicit recreate or changed effective spec/layout
 }
 
 // New makes a controller writing to log. publish is called from the controller goroutine
@@ -110,6 +110,7 @@ func (c *Controller) Run(ctx context.Context) {
 	c.logf(activity.Info, "%s", c.modeText())
 	c.displays.TrackModes(c.idle())
 	c.emit()
+	c.applyConfig(c.cfg)
 
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
@@ -154,7 +155,7 @@ func (c *Controller) SetConfig(cfg Config) {
 	c.send(func() {
 		cfg = cfg.Normalize()
 		old := c.cfg
-		c.cfg = cfg
+		c.applyConfig(cfg)
 		c.machine.SetParams(cfg.Detect)
 		c.source.SetPrefixes(cfg.Processes)
 		if old.Active != cfg.Active {
@@ -194,7 +195,7 @@ func (c *Controller) RemoveNow() {
 // System Settings and wants the configured one back.
 func (c *Controller) Recreate() {
 	c.send(func() {
-		c.builtSpec = device.Spec{}
+		c.rebuild = true
 		c.retryAfter = time.Time{}
 	})
 }
@@ -238,17 +239,24 @@ func (c *Controller) desired() bool {
 	return c.cfg.Mode == ModeAuto && c.snap.Connected && !c.snap.Suppressed
 }
 
-func (c *Controller) reconcile() {
-	spec, err := device.BuildSpec(c.cfg.ActiveDevice())
-	c.snap.Spec = spec
-	c.snap.SpecErr = ""
+// Display geometry depends on configuration, not on network samples or timers.
+func (c *Controller) applyConfig(cfg Config) {
+	spec, err := device.BuildSpec(cfg.ActiveDevice())
+	if c.snap.DisplayOn && (c.cfg.Layout != cfg.Layout || !reflect.DeepEqual(spec, c.snap.Spec)) {
+		c.rebuild = true
+	}
+	c.cfg, c.snap.Spec, c.snap.SpecErr = cfg, spec, ""
 	if err != nil {
 		c.snap.SpecErr = err.Error()
 	}
-	want := c.desired() && err == nil
+}
+
+func (c *Controller) reconcile() {
+	spec := c.snap.Spec
+	want := c.desired() && c.snap.SpecErr == ""
 
 	switch {
-	case want && c.snap.DisplayOn && (!specEqual(spec, c.builtSpec) || c.builtLay != c.cfg.Layout):
+	case want && c.snap.DisplayOn && c.rebuild:
 		c.logf(activity.Info, "设置已变更，重建虚拟屏")
 		c.create(spec)
 	case want && !c.snap.DisplayOn:
@@ -272,7 +280,7 @@ func (c *Controller) create(spec device.Spec) {
 	defer func() { c.snap.Busy = false }()
 
 	id, err := c.displays.Create(spec, c.cfg.Layout)
-	c.builtSpec, c.builtLay = spec, c.cfg.Layout
+	c.rebuild = false
 	if id == 0 {
 		c.snap.DisplayOn, c.snap.DisplayID = false, 0
 		c.snap.LastErr = err.Error()
@@ -298,7 +306,6 @@ func (c *Controller) destroy() {
 	c.displays.Destroy()
 	c.snap.Busy = false
 	c.snap.DisplayOn, c.snap.DisplayID = false, 0
-	c.builtSpec = device.Spec{}
 	c.logf(activity.Info, "虚拟屏已移除，显示器排列已恢复")
 }
 
@@ -309,7 +316,6 @@ func (c *Controller) checkDisplay() {
 	}
 	if _, ok := c.displays.Active(); !ok {
 		c.snap.DisplayOn, c.snap.DisplayID = false, 0
-		c.builtSpec = device.Spec{}
 		c.logf(activity.Warn, "虚拟屏被系统移除")
 	}
 }
@@ -334,18 +340,4 @@ func layoutText(l display.Layout) string {
 	default:
 		return "扩展显示"
 	}
-}
-
-func specEqual(a, b device.Spec) bool {
-	if a.Name != b.Name || a.Selected != b.Selected || a.RefreshHz != b.RefreshHz ||
-		a.MaxPixelW != b.MaxPixelW || a.MaxPixelH != b.MaxPixelH ||
-		a.WidthMM != b.WidthMM || a.HeightMM != b.HeightMM || len(a.Modes) != len(b.Modes) {
-		return false
-	}
-	for i := range a.Modes {
-		if a.Modes[i] != b.Modes[i] {
-			return false
-		}
-	}
-	return true
 }

@@ -2,6 +2,7 @@ package detector
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"os/exec"
@@ -25,36 +26,32 @@ type Sample struct {
 // counters are cumulative byte counts per pid.
 type counters map[int][2]uint64
 
-// parseLine reads one nettop CSV line such as "UURemoteServer.3268,381370,297154,".
-// header reports the ",bytes_in,bytes_out," line that starts each sample.
-func parseLine(line string) (name string, pid int, in, out uint64, header, ok bool) {
-	line = strings.TrimSpace(line)
-	if strings.HasPrefix(line, ",") {
-		return "", 0, 0, 0, true, false
+// parseLine reads a nettop row ("UURemoteServer.3268,381370,297154,").
+// Only matching process names need numeric parsing. Scanner owns line.
+func parseLine(line []byte, prefixes []string) (pid int, in, out uint64, header, ok bool) {
+	line = bytes.TrimSpace(line)
+	if len(line) > 0 && line[0] == ',' {
+		return 0, 0, 0, true, false
 	}
-	parts := strings.Split(line, ",")
-	if len(parts) < 3 {
-		return "", 0, 0, 0, false, false
+	proc, fields, found := bytes.Cut(line, []byte(","))
+	dot := bytes.LastIndexByte(proc, '.')
+	if !found || dot <= 0 || !matches(proc[:dot], prefixes) {
+		return 0, 0, 0, false, false
 	}
-	dot := strings.LastIndexByte(parts[0], '.')
-	if dot <= 0 {
-		return "", 0, 0, 0, false, false
+	first, rest, found := bytes.Cut(fields, []byte(","))
+	if !found {
+		return 0, 0, 0, false, false
 	}
-	pid, err := strconv.Atoi(parts[0][dot+1:])
-	if err != nil {
-		return "", 0, 0, 0, false, false
-	}
-	in, err1 := strconv.ParseUint(parts[1], 10, 64)
-	out, err2 := strconv.ParseUint(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		return "", 0, 0, 0, false, false
-	}
-	return parts[0][:dot], pid, in, out, false, true
+	second, _, _ := bytes.Cut(rest, []byte(","))
+	pid, err := strconv.Atoi(string(proc[dot+1:]))
+	in, errIn := strconv.ParseUint(string(first), 10, 64)
+	out, errOut := strconv.ParseUint(string(second), 10, 64)
+	return pid, in, out, false, err == nil && errIn == nil && errOut == nil
 }
 
-func matches(name string, prefixes []string) bool {
+func matches(name []byte, prefixes []string) bool {
 	for _, p := range prefixes {
-		if p != "" && strings.HasPrefix(name, p) {
+		if p != "" && bytes.HasPrefix(name, []byte(p)) {
 			return true
 		}
 	}
@@ -181,14 +178,14 @@ func readSamples(ctx context.Context, r io.Reader, prefixes func() []string, con
 		cur = nil
 	}
 	for sc.Scan() {
-		name, pid, in, out, header, ok := parseLine(sc.Text())
+		pid, in, out, header, ok := parseLine(sc.Bytes(), pfx)
 		if header {
 			flush()
 			cur = counters{}
 			pfx = prefixes()
 			continue
 		}
-		if ok && cur != nil && matches(name, pfx) {
+		if ok && cur != nil {
 			cur[pid] = [2]uint64{in, out}
 		}
 	}
@@ -252,7 +249,7 @@ func countConns(ctx context.Context, prefixes []string) int {
 
 func countConnLines(out string) int {
 	n := 0
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if strings.Contains(line, "->") && !strings.Contains(line, "(LISTEN)") &&
 			!strings.Contains(line, "->127.0.0.1") && !strings.Contains(line, "->[::1]") {
 			n++

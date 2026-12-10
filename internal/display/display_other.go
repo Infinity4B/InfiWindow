@@ -2,8 +2,6 @@
 
 package display
 
-import "github.com/Infinity4B/infiwindow/internal/remote/device"
-
 // Manager is a no-op outside macOS.
 type Manager struct{}
 
