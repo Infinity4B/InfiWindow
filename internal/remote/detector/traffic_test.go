@@ -8,19 +8,24 @@ import (
 )
 
 func TestParseLine(t *testing.T) {
-	name, pid, in, out, header, ok := parseLine("UURemoteServer.3268,381370,297154,\r")
-	if !ok || header || name != "UURemoteServer" || pid != 3268 || in != 381370 || out != 297154 {
-		t.Fatalf("got %q %d %d %d %v %v", name, pid, in, out, header, ok)
+	pid, in, out, header, ok := parseLine([]byte("UURemoteServer.3268,381370,297154,\r"), []string{"UURemote"})
+	if !ok || header || pid != 3268 || in != 381370 || out != 297154 {
+		t.Fatalf("got %d %d %d %v %v", pid, in, out, header, ok)
 	}
-	if _, _, _, _, header, _ := parseLine(",bytes_in,bytes_out,"); !header {
+	if _, _, _, header, _ := parseLine([]byte(",bytes_in,bytes_out,"), nil); !header {
 		t.Fatal("header not detected")
 	}
-	if _, _, _, _, _, ok := parseLine("garbage"); ok {
-		t.Fatal("garbage parsed")
-	}
-	// Names may contain dots; the pid is after the last one.
-	if name, pid, _, _, _, ok := parseLine("com.apple.Web.12,1,2,"); !ok || name != "com.apple.Web" || pid != 12 {
-		t.Fatalf("dotted name: %q %d", name, pid)
+	for _, tc := range []struct {
+		row, prefix string
+		ok          bool
+	}{
+		{"garbage", "gar", false}, {"com.apple.Web.12,1,2", "com.apple.Web", true}, {"Wide.32,1,2", "Wide.3", false},
+		{"  程序.123,1,2,extra,fields  ", "程", true}, {"good.12,1,broken", "good", false}, {"good.12,18446744073709551616,2", "good", false},
+		{"good.2,1,2", "", false}, {"good.bad,1,2", "good", false},
+	} {
+		if _, _, _, _, got := parseLine([]byte(tc.row), []string{tc.prefix}); got != tc.ok {
+			t.Fatalf("row %q prefix %q: got %v", tc.row, tc.prefix, got)
+		}
 	}
 }
 
@@ -64,5 +69,29 @@ UURemoteS 3268   4b   66u  IPv4 0x5      0t0  UDP *:5353
 `
 	if n := countConnLines(out); n != 2 {
 		t.Fatalf("want 2, got %d", n)
+	}
+}
+
+func TestReadSamplesRefreshesPrefixesAtHeaders(t *testing.T) {
+	// A PID can be reused by another name: sampling and rates remain keyed
+	// by PID, with prefixes captured once per block, as before.
+	const input = ",h\nOld.4,0,0\nOther.5,0,0\n,h\nOld.5,4096,4096\nNew.4,2048,1024,extra\n,h"
+	calls := 0
+	prefixes := func() []string {
+		calls++
+		if calls <= 2 {
+			return []string{"Old"}
+		}
+		return []string{"New"}
+	}
+	at := time.Unix(1000, 0)
+	samples := make(chan Sample, 2)
+	_ = readSamples(context.Background(), strings.NewReader(input), prefixes, func() int { return 1 }, samples, func() time.Time { at = at.Add(time.Second); return at })
+	if len(samples) != 1 {
+		t.Fatalf("got %d samples", len(samples))
+	}
+	got := <-samples
+	if got.Processes != 1 || got.UploadKBps != 1 || got.DownKBps != 2 || calls != 4 {
+		t.Fatalf("mismatched filtering or sample boundary: %+v, calls=%d", got, calls)
 	}
 }
